@@ -17,7 +17,7 @@ mcp = FastMCP("tomato-ai-platform")
 async def top_spending_team(hours: int = 24) -> str:
     """Return the team that spent the most INR over the last N hours."""
     base = get_settings().control_plane_base_url.rstrip("/")
-    async with httpx.AsyncClient(timeout=15.0) as client:
+    async with httpx.AsyncClient(timeout=15.0, headers={"Authorization": f"Bearer {get_settings().admin_api_key}"}) as client:
         resp = await client.get(f"{base}/api/analytics/spend-by-team", params={"hours": hours})
         resp.raise_for_status()
         teams = resp.json()
@@ -31,7 +31,7 @@ async def top_spending_team(hours: int = 24) -> str:
 async def team_budget_status(team_id: str) -> str:
     """Return budget, spent INR, remaining INR, and token usage for a given team ID."""
     base = get_settings().control_plane_base_url.rstrip("/")
-    async with httpx.AsyncClient(timeout=15.0) as client:
+    async with httpx.AsyncClient(timeout=15.0, headers={"Authorization": f"Bearer {get_settings().admin_api_key}"}) as client:
         resp = await client.get(f"{base}/api/budgets/{team_id}")
         resp.raise_for_status()
         return json.dumps(resp.json(), indent=2)
@@ -41,7 +41,7 @@ async def team_budget_status(team_id: str) -> str:
 async def platform_summary(hours: int = 24) -> str:
     """Return p50/p95 latency, error rate, cache hit rate, fallback rate, and total spend."""
     base = get_settings().control_plane_base_url.rstrip("/")
-    async with httpx.AsyncClient(timeout=15.0) as client:
+    async with httpx.AsyncClient(timeout=15.0, headers={"Authorization": f"Bearer {get_settings().admin_api_key}"}) as client:
         resp = await client.get(f"{base}/api/analytics/summary", params={"hours": hours})
         resp.raise_for_status()
         return json.dumps(resp.json(), indent=2)
@@ -61,7 +61,7 @@ async def provider_health() -> str:
 async def shadow_comparison_report(hours: int = 24) -> str:
     """Compare shadow candidate models against primary traffic."""
     base = get_settings().control_plane_base_url.rstrip("/")
-    async with httpx.AsyncClient(timeout=15.0) as client:
+    async with httpx.AsyncClient(timeout=15.0, headers={"Authorization": f"Bearer {get_settings().admin_api_key}"}) as client:
         resp = await client.get(f"{base}/api/analytics/shadow-report", params={"hours": hours})
         resp.raise_for_status()
         return json.dumps(resp.json(), indent=2)

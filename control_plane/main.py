@@ -4,6 +4,7 @@ from contextlib import asynccontextmanager
 
 from fastapi import FastAPI
 
+from control_plane.auth import require_admin
 from control_plane.routes import (
     admin_dashboard,
     analytics,
@@ -40,6 +41,7 @@ async def lifespan(app: FastAPI):
 
 
 app = FastAPI(title="Tomato AI Control Plane", lifespan=lifespan)
+app.middleware("http")(require_admin)
 
 
 @app.get("/health")

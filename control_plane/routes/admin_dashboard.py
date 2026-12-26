@@ -204,13 +204,21 @@ DASHBOARD_HTML = """<!DOCTYPE html>
       if (res.ok) loadAll();
     }
 
+    // Escape API data before it goes into innerHTML (model names come from callers).
+    function esc(v) {
+      if (typeof v === 'string') return v.replace(/[&<>"']/g, c => '&#' + c.charCodeAt(0) + ';');
+      if (Array.isArray(v)) return v.map(esc);
+      if (v && typeof v === 'object') return Object.fromEntries(Object.entries(v).map(([k, x]) => [k, esc(x)]));
+      return v;
+    }
+
     async function loadAll() {
       const [sum, spendRows, teams, prompts, traces] = await Promise.all([
         fetch('/api/analytics/summary?hours=24').then(r => r.json()).catch(() => null),
-        fetch('/api/analytics/spend-by-team?hours=24').then(r => r.json()).catch(() => []),
-        fetch('/api/teams').then(r => r.json()).catch(() => []),
-        fetch('/api/prompts').then(r => r.json()).catch(() => []),
-        fetch('/api/analytics/traces?limit=25').then(r => r.json()).catch(() => []),
+        fetch('/api/analytics/spend-by-team?hours=24').then(r => r.json()).then(esc).catch(() => []),
+        fetch('/api/teams').then(r => r.json()).then(esc).catch(() => []),
+        fetch('/api/prompts').then(r => r.json()).then(esc).catch(() => []),
+        fetch('/api/analytics/traces?limit=25').then(r => r.json()).then(esc).catch(() => []),
       ]);
 
       if (sum) {
