@@ -19,7 +19,7 @@ async def main() -> None:
     dataset_path = Path(__file__).parent / "eval_dataset_refund.json"
     cases = json.loads(dataset_path.read_text(encoding="utf-8"))
 
-    async with httpx.AsyncClient(timeout=30.0) as client:
+    async with httpx.AsyncClient(timeout=30.0, headers={"Authorization": f"Bearer {settings.admin_api_key}"}) as client:
         # 1. Create a team + API key for the eval run
         team_resp = await client.post(
             f"{cp_base}/api/teams",
@@ -99,7 +99,7 @@ async def main() -> None:
         print(json.dumps(summary, indent=2))
 
         # 4. Promote v2 without redeploy
-        async with httpx.AsyncClient(timeout=15.0) as client:
+        async with httpx.AsyncClient(timeout=15.0, headers={"Authorization": f"Bearer {settings.admin_api_key}"}) as client:
             prom = await client.post(f"{cp_base}/api/prompts/{prompt_id}/promote/{v2_id}")
             prom.raise_for_status()
             print(f"\nPromoted prompt version v2 ({v2_id}) as active with zero deploy!")
