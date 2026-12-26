@@ -1,0 +1,34 @@
+[
+  {
+    "input": {
+      "order_id": "ORD-101",
+      "status": "delivered",
+      "reason": "product defective"
+    },
+    "expected": "eligible"
+  },
+  {
+    "input": {
+      "order_id": "ORD-103",
+      "status": "pending",
+      "reason": "changed mind"
+    },
+    "expected": "not eligible"
+  },
+  {
+    "input": {
+      "order_id": "ORD-104",
+      "status": "refunded",
+      "reason": "duplicate charge"
+    },
+    "expected": "already refunded"
+  },
+  {
+    "input": {
+      "order_id": "ORD-102",
+      "status": "delivered",
+      "reason": "wrong size"
+    },
+    "expected": "eligible"
+  }
+]
