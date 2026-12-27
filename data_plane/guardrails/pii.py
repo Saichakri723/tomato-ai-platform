@@ -85,6 +85,15 @@ def redact_messages(messages: list[ChatMessage]) -> tuple[list[ChatMessage], int
     total_redactions = 0
 
     for msg in messages:
+        if msg.tool_calls:
+            calls = []
+            for call in msg.tool_calls:
+                function = dict(call.get("function") or {})
+                if isinstance(function.get("arguments"), str):
+                    function["arguments"], count = redact_text(function["arguments"])
+                    total_redactions += count
+                calls.append({**call, "function": function})
+            msg = msg.model_copy(update={"tool_calls": calls})
         if isinstance(msg.content, str):
             new_content, count = redact_text(msg.content)
             total_redactions += count

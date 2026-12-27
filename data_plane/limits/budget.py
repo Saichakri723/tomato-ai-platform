@@ -27,7 +27,7 @@ async def check_budget(
     """
     redis = get_redis()
 
-    raw_spent = await redis.get(_spent_key(team_id))
+    raw_spent, raw_tokens = await redis.mget(_spent_key(team_id), _tokens_key(team_id))
     if raw_spent is None:
         spent_inr = float(db_spent_inr)
         await redis.set(_spent_key(team_id), str(spent_inr), ex=3600)
@@ -41,7 +41,6 @@ async def check_budget(
         )
 
     if token_budget is not None:
-        raw_tokens = await redis.get(_tokens_key(team_id))
         if raw_tokens is None:
             tokens_used = int(db_tokens_used)
             await redis.set(_tokens_key(team_id), str(tokens_used), ex=3600)

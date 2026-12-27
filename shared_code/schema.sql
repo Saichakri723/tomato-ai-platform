@@ -102,6 +102,8 @@ CREATE TABLE IF NOT EXISTS traces (
     created_at              TIMESTAMPTZ NOT NULL DEFAULT NOW()
 );
 
+ALTER TABLE traces ADD COLUMN IF NOT EXISTS ab_variant TEXT;
+
 CREATE INDEX IF NOT EXISTS idx_traces_team_created ON traces(team_id, created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_traces_created ON traces(created_at DESC);
 CREATE INDEX IF NOT EXISTS idx_traces_provider_status ON traces(provider, status_code);

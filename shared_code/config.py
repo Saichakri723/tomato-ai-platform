@@ -19,11 +19,11 @@ class Settings(BaseSettings):
     gemini_api_key: str = ""
     groq_api_key: str = ""
 
-    # Pinecone Semantic Cache
-    pinecone_api_key: str = ""
-    pinecone_index_name: str = "tomato-semantic-cache"
-    pinecone_cloud: str = "aws"
-    pinecone_region: str = "us-east-1"
+    # Provider endpoints (overridden by the load test to point at a mock)
+    groq_api_base: str = "https://api.groq.com/openai/v1"
+    gemini_api_base: str = "https://generativelanguage.googleapis.com/v1beta"
+
+    # Semantic cache (Redis)
     semantic_cache_threshold: float = 0.92
     semantic_cache_ttl_seconds: int = 3600
 

@@ -16,7 +16,7 @@ Product Teams / refund_agent.py
 │ 3. Pre-flight INR & token budget check (Redis, seeded from Postgres)               │
 │ 4. PII redaction for English & Hindi Devanagari (before provider calls & logs)     │
 │ 5. Per-team blocked-topics policy check                                            │
-│ 6. Semantic cache lookup (Pinecone, team-isolated namespace, fail-open)            │
+│ 6. Semantic cache lookup (Redis, per team, fail-open)                            │
 │ 7. Routing, retries with jitter, circuit breaker, cross-provider fallback          │
 │ 8. JSON-schema output validation with 1 automatic repair retry                     │
 │ 9. Non-blocking XADD trace emit to Redis Streams  ──► HOT PATH ENDS HERE           │
@@ -54,12 +54,12 @@ Standalone consumer reading from the Redis Stream (`tomato:traces`) in batches (
 - Can be stopped or restarted without dropping gateway traffic; pending events stay in the stream.
 
 ### 4. Supporting Components
-- **Semantic Cache (`data_plane/cache/`)**: Uses Pinecone with strict `namespace = str(team_id)` isolation. Skips streaming, tool-calling, and high-temperature (`> 0.3`) requests. Matches `system_hash` and extracted `entity_sig` (order IDs/numbers) to avoid returning stale answers across different entities. Fails open on timeouts or Pinecone errors.
+- **Semantic Cache (`data_plane/cache/`)**: Redis, keyed per team. Skips streaming, tool calls and `temperature > 0.3`. A match needs the same context and the same numbers or order IDs; identical questions hit directly, reworded ones on `gemini-embedding-2` similarity.
 - **Guardrails (`data_plane/guardrails/`)**: Redacts phone numbers, emails, Aadhaar, and PAN (including Hindi Devanagari labels/numerals) before anything reaches an external LLM or trace log. Enforces per-team blocked topics and validates `json_schema` responses with at most one repair retry.
 - **Routing & Resilience (`data_plane/routing/`)**: Supports `cheapest`, `fastest`, and `best_quality` policies when `model="auto"`. Each `(provider, model)` pair has its own circuit breaker (`CLOSED → OPEN → HALF_OPEN → CLOSED`). The per-request `X-Tomato-Chaos: fail-provider=<name>` header simulates failure without calling `record_failure()`, so chaos tests never trip the global breaker.
 - **Eval Runner (`eval_runner.py`)**: Runs prompt versions across configured models through the live gateway so eval calls are traced and billed like normal traffic.
 - **Reference Agent (`refund_agent.py`)**: Multi-turn tool-calling refund agent (`get_order`, `check_refund_eligibility`, `issue_refund`) that talks exclusively to the gateway.
-- **MCP Server (`mcp_server.py`)**: Read-only `FastMCP` server exposing platform summary, top spending team, team budget status, breaker health, and shadow model comparison tools over the existing HTTP APIs.
+- **MCP Server (`mcp_server.py`)**: Read-only `FastMCP` tools (platform summary, top spending team, budgets, breaker health, shadow comparison), hosted by the control plane at `/mcp` behind the admin key.
 
 ## Data Model (`shared_code/schema.sql`)
 

@@ -122,6 +122,14 @@ DASHBOARD_HTML = """<!DOCTYPE html>
   </section>
 
   <section>
+    <h2>Eval Runs</h2>
+    <table>
+      <thead><tr><th>Run</th><th>Status</th><th>Prompt</th><th>Model</th><th>Accuracy</th><th>Latency (ms)</th><th>Cost (INR)</th><th>Errors</th></tr></thead>
+      <tbody id="evals-body"><tr><td colspan="8">Loading...</td></tr></tbody>
+    </table>
+  </section>
+
+  <section>
     <h2>Recent Traces (Redacted)</h2>
     <table>
       <thead><tr><th>Request</th><th>Provider / Model</th><th>Policy</th><th>Tokens</th><th>Cost</th><th>Latency</th><th>Flags</th><th>Status</th></tr></thead>
@@ -213,12 +221,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
     }
 
     async function loadAll() {
-      const [sum, spendRows, teams, prompts, traces] = await Promise.all([
+      const [sum, spendRows, teams, prompts, traces, runs] = await Promise.all([
         fetch('/api/analytics/summary?hours=24').then(r => r.json()).catch(() => null),
         fetch('/api/analytics/spend-by-team?hours=24').then(r => r.json()).then(esc).catch(() => []),
         fetch('/api/teams').then(r => r.json()).then(esc).catch(() => []),
         fetch('/api/prompts').then(r => r.json()).then(esc).catch(() => []),
         fetch('/api/analytics/traces?limit=25').then(r => r.json()).then(esc).catch(() => []),
+        fetch('/api/evals/runs').then(r => r.json()).then(esc).catch(() => []),
       ]);
 
       if (sum) {
@@ -273,6 +282,13 @@ DASHBOARD_HTML = """<!DOCTYPE html>
           </td>
         </tr>`;
       }).join('') || '<tr><td colspan="4">No prompts registered yet</td></tr>';
+
+      document.getElementById('evals-body').innerHTML = (runs || []).flatMap(run => {
+        const rows = Object.values(run.summary || {}).filter(r => r.model);
+        const head = `<td>${run.id.slice(0, 8)}</td><td>${run.status}</td>`;
+        if (!rows.length) return [`<tr>${head}<td colspan="6">-</td></tr>`];
+        return rows.map(r => `<tr>${head}<td>${r.prompt_version}</td><td>${r.model}</td><td>${(r.avg_accuracy * 100).toFixed(0)}%</td><td>${r.avg_latency_ms}</td><td>${r.total_cost_inr.toFixed(5)}</td><td>${r.errors}/${r.cases}</td></tr>`);
+      }).join('') || '<tr><td colspan="8">No eval runs yet</td></tr>';
 
       document.getElementById('traces-body').innerHTML = (traces || []).map(tr => {
         const flags = [

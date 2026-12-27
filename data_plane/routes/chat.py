@@ -16,7 +16,7 @@ import asyncio
 import json
 import time
 import uuid
-from typing import AsyncIterator
+from typing import Any, AsyncIterator, Coroutine
 
 from fastapi import APIRouter, Depends, Header, Request
 from fastapi.responses import JSONResponse, StreamingResponse
@@ -32,6 +32,7 @@ from data_plane.guardrails.schema_validator import (
 from data_plane.guardrails.topics import check_blocked_topics
 from data_plane.limits.budget import check_budget
 from data_plane.limits.rate_limiter import check_rate_limit
+from data_plane.prompts import PromptError, resolve_prompt
 from data_plane.providers.base import ProviderError
 from data_plane.routing.router import (
     circuit_breaker,
@@ -40,12 +41,21 @@ from data_plane.routing.router import (
     resolve_candidates,
     stream_with_fallback,
 )
-from data_plane.routing.shadow import fire_shadow_request
-from data_plane.schemas import ChatCompletionRequest
+from data_plane.routing.shadow import fire_shadow_request, pick_ab_variant
+from data_plane.schemas import ChatCompletionRequest, ChatMessage
 from data_plane.trace.producer import emit_trace
 from shared_code.pricing_table import calculate_cost_inr
 
 router = APIRouter(prefix="/v1", tags=["chat"])
+
+# The event loop only holds weak references to tasks, so keep them until done.
+_background_tasks: set[asyncio.Task] = set()
+
+
+def _background(coro: Coroutine) -> None:
+    task = asyncio.create_task(coro)
+    _background_tasks.add(task)
+    task.add_done_callback(_background_tasks.discard)
 
 
 def _error_json(status_code: int, message: str, err_type: str, code: str, headers: dict[str, str] | None = None) -> JSONResponse:
@@ -70,39 +80,69 @@ def _preview_text(messages) -> str:
     return ""
 
 
+def _usage(result: dict[str, Any]) -> tuple[int, int, int]:
+    usage = result.get("usage") or {}
+    prompt = int(usage.get("prompt_tokens", 0))
+    completion = int(usage.get("completion_tokens", 0))
+    return prompt, completion, int(usage.get("total_tokens", prompt + completion))
+
+
+def _output_text(result: dict[str, Any]) -> str:
+    return ((result.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
+
+
+def _as_sse(result: dict[str, Any]) -> list[str]:
+    """Replay a finished completion as SSE (used when output had to be validated first)."""
+    base = {k: result.get(k) for k in ("id", "created", "model")} | {"object": "chat.completion.chunk"}
+    choice = (result.get("choices") or [{}])[0]
+    message = choice.get("message") or {}
+    delta = {"role": "assistant", "content": message.get("content")}
+    if message.get("tool_calls"):
+        delta["tool_calls"] = [{"index": i, **c} for i, c in enumerate(message["tool_calls"])]
+    chunks = [
+        base | {"choices": [{"index": 0, "delta": delta, "finish_reason": None}]},
+        base | {"choices": [{"index": 0, "delta": {}, "finish_reason": choice.get("finish_reason", "stop")}],
+                "usage": result.get("usage")},
+    ]
+    return [f"data: {json.dumps(c)}\n\n" for c in chunks] + ["data: [DONE]\n\n"]
+
+
 @router.post("/chat/completions")
 async def chat_completions(
     payload: ChatCompletionRequest,
     request: Request,
     auth: AuthContext = Depends(authenticate_request),
     x_tomato_chaos: str | None = Header(default=None, alias="X-Tomato-Chaos"),
-    x_tomato_prompt_version_id: str | None = Header(default=None, alias="X-Tomato-Prompt-Version-Id"),
+    x_tomato_prompt_version_id: uuid.UUID | None = Header(default=None, alias="X-Tomato-Prompt-Version-Id"),
     x_tomato_shadow_model: str | None = Header(default=None, alias="X-Tomato-Shadow-Model"),
 ):
     started = time.perf_counter()
     request_id = f"req-{uuid.uuid4().hex[:20]}"
+    team_id = str(auth.team_id)
     http_client = request.app.state.http_client
     chaos_fail = parse_chaos_header(x_tomato_chaos)
 
-    # 1. RPM Rate Limit (per API key)
+    trace: dict[str, Any] = {
+        "request_id": request_id,
+        "team_id": team_id,
+        "api_key_id": str(auth.api_key_id),
+        "prompt_version_id": str(x_tomato_prompt_version_id) if x_tomato_prompt_version_id else None,
+        "requested_model": payload.model,
+        "routing_policy": auth.default_policy,
+    }
+
+    def emit(status: int, **fields: Any) -> None:
+        latency_ms = int((time.perf_counter() - started) * 1000)
+        _background(emit_trace({**trace, "latency_ms": latency_ms, "status_code": status, **fields}))
+
+    def fail(status: int, message: str, err_type: str, code: str, headers=None, **fields: Any) -> JSONResponse:
+        emit(status, error_type=code, **fields)
+        return _error_json(status, message, err_type, code, headers=headers)
+
+    # 1. RPM rate limit (per API key)
     allowed, retry_after = await check_rate_limit(str(auth.api_key_id), auth.rpm_limit)
     if not allowed:
-        latency_ms = int((time.perf_counter() - started) * 1000)
-        asyncio.create_task(
-            emit_trace(
-                {
-                    "request_id": request_id,
-                    "team_id": str(auth.team_id),
-                    "api_key_id": str(auth.api_key_id),
-                    "requested_model": payload.model,
-                    "routing_policy": auth.default_policy,
-                    "latency_ms": latency_ms,
-                    "status_code": 429,
-                    "error_type": "rate_limit_exceeded",
-                }
-            )
-        )
-        return _error_json(
+        return fail(
             429,
             f"Rate limit exceeded ({auth.rpm_limit} RPM). Retry after {retry_after}s.",
             "rate_limit_error",
@@ -110,112 +150,73 @@ async def chat_completions(
             headers={"Retry-After": str(retry_after)},
         )
 
-    # 2. Budget Pre-flight Check (per team)
-    budget_ok, budget_reason = await check_budget(
-        str(auth.team_id),
-        auth.budget_inr,
-        auth.spent_inr,
-        auth.token_budget,
-    )
+    # 2. Budget pre-flight check (per team)
+    budget_ok, budget_reason = await check_budget(team_id, auth.budget_inr, auth.spent_inr, auth.token_budget)
     if not budget_ok:
-        latency_ms = int((time.perf_counter() - started) * 1000)
-        asyncio.create_task(
-            emit_trace(
-                {
-                    "request_id": request_id,
-                    "team_id": str(auth.team_id),
-                    "api_key_id": str(auth.api_key_id),
-                    "requested_model": payload.model,
-                    "routing_policy": auth.default_policy,
-                    "latency_ms": latency_ms,
-                    "status_code": 429,
-                    "error_type": "budget_exceeded",
-                }
-            )
-        )
-        return _error_json(429, budget_reason or "Team budget exceeded.", "budget_error", "budget_exceeded")
+        return fail(429, budget_reason or "Team budget exceeded.", "budget_error", "budget_exceeded")
 
-    # 3. Guardrail: PII Redaction (English + Hindi) BEFORE provider & logs
+    # 3. Render the promoted prompt version, if the caller asked for one
+    if payload.prompt:
+        try:
+            version_id, text = await resolve_prompt(team_id, payload.prompt.name, payload.prompt.variables)
+        except PromptError as exc:
+            return fail(400, str(exc), "invalid_request_error", "invalid_prompt")
+        trace["prompt_version_id"] = version_id
+        role = "system" if payload.messages else "user"
+        payload = payload.model_copy(
+            update={"messages": [ChatMessage(role=role, content=text), *payload.messages], "prompt": None}
+        )
+
+    # 4. PII redaction (English + Hindi) BEFORE provider and logs
     safe_messages, pii_count = redact_messages(payload.messages)
     safe_req = payload.model_copy(update={"messages": safe_messages})
-    redacted_preview = _preview_text(safe_messages)
+    trace["pii_redacted_count"] = pii_count
+    trace["redacted_prompt_preview"] = _preview_text(safe_messages)
 
-    # 4. Guardrail: Blocked Topics Policy
+    # 5. Blocked topics
     topic_ok, matched_topic = check_blocked_topics(safe_messages, auth.blocked_topics)
     if not topic_ok:
-        latency_ms = int((time.perf_counter() - started) * 1000)
-        asyncio.create_task(
-            emit_trace(
-                {
-                    "request_id": request_id,
-                    "team_id": str(auth.team_id),
-                    "api_key_id": str(auth.api_key_id),
-                    "requested_model": payload.model,
-                    "routing_policy": auth.default_policy,
-                    "pii_redacted_count": pii_count,
-                    "latency_ms": latency_ms,
-                    "status_code": 400,
-                    "error_type": "blocked_topic",
-                    "redacted_prompt_preview": redacted_preview,
-                }
-            )
-        )
-        return _error_json(
+        return fail(
             400,
             f"Request blocked by team content policy (topic: '{matched_topic}').",
             "policy_violation",
             "blocked_topic",
         )
 
-    # 5. Semantic Cache Lookup (strictly isolated by team_id)
-    if not safe_req.stream:
-        cached = await lookup_cache(str(auth.team_id), safe_req, http_client)
-        if cached is not None:
-            latency_ms = int((time.perf_counter() - started) * 1000)
-            asyncio.create_task(
-                emit_trace(
-                    {
-                        "request_id": request_id,
-                        "team_id": str(auth.team_id),
-                        "api_key_id": str(auth.api_key_id),
-                        "prompt_version_id": x_tomato_prompt_version_id,
-                        "requested_model": payload.model,
-                        "routed_model": cached.get("model"),
-                        "provider": "cache",
-                        "routing_policy": auth.default_policy,
-                        "prompt_tokens": 0,
-                        "completion_tokens": 0,
-                        "total_tokens": 0,
-                        "cost_inr": 0.0,
-                        "latency_ms": latency_ms,
-                        "cache_hit": True,
-                        "pii_redacted_count": pii_count,
-                        "status_code": 200,
-                        "redacted_prompt_preview": redacted_preview,
-                    }
-                )
-            )
-            return JSONResponse(
-                content=cached,
-                headers={"X-Tomato-Cache": "HIT", "X-Tomato-Request-Id": request_id},
-            )
+    # 6. A/B split for requests that leave the model to us
+    routes_by_policy = resolve_candidates(safe_req.model, auth.default_policy) == resolve_candidates(
+        "auto", auth.default_policy
+    )
+    if routes_by_policy:
+        variant = pick_ab_variant(auth.ab_config, request_id)
+        if variant:
+            safe_req = safe_req.model_copy(update={"model": variant})
+            trace["ab_variant"] = variant
 
-    # 6. Resolve routing candidates (with optional A/B routing when model == "auto")
+    # 7. Semantic cache. Skipped under chaos (it asks about live providers) and for
+    # eval runs, whose latency and cost must come from the model.
+    if not chaos_fail and not x_tomato_prompt_version_id:
+        cached = await lookup_cache(team_id, safe_req, http_client)
+        if cached is not None:
+            emit(200, routed_model=cached.get("model"), provider="cache", cache_hit=True)
+            return JSONResponse(content=cached, headers={"X-Tomato-Cache": "HIT", "X-Tomato-Request-Id": request_id})
+
     candidates = resolve_candidates(safe_req.model, auth.default_policy)
 
-    # Optional shadow request sent in the background without blocking the caller.
-    if x_tomato_shadow_model:
-        asyncio.create_task(
+    # Shadow copy (header, else the team's setting) never delays the caller.
+    shadow_model = x_tomato_shadow_model or auth.shadow_model
+    if shadow_model:
+        _background(
             fire_shadow_request(
                 safe_req,
-                x_tomato_shadow_model,
+                shadow_model,
                 http_client,
                 on_complete=lambda s: emit_trace(
                     {
                         "request_id": f"{request_id}-shadow",
-                        "team_id": str(auth.team_id),
+                        "team_id": team_id,
                         "api_key_id": str(auth.api_key_id),
-                        "requested_model": x_tomato_shadow_model,
+                        "requested_model": shadow_model,
                         "routed_model": s["model"],
                         "provider": s["provider"],
                         "routing_policy": "shadow",
@@ -224,140 +225,100 @@ async def chat_completions(
                         "total_tokens": s["prompt_tokens"] + s["completion_tokens"],
                         "cost_inr": s["cost_inr"],
                         "latency_ms": s["latency_ms"],
-                        "shadow_model": x_tomato_shadow_model,
+                        "shadow_model": shadow_model,
                         "status_code": s["status_code"],
                     }
                 ),
             )
         )
 
-    # 7A. Non-streaming path
-    if not safe_req.stream:
+    def upstream_failure(err: ProviderError) -> JSONResponse:
+        emit(err.status_code, error_type=f"{err.provider}_error")
+        return _error_json(err.status_code, err.message, "upstream_provider_error", f"{err.provider}_{err.status_code}")
+
+    schema = extract_json_schema(safe_req.response_format)
+
+    # 8A. Whole-response path. A JSON schema needs the full output, even for streams.
+    if not safe_req.stream or schema:
+        upstream_req = safe_req.model_copy(update={"stream": False})
         try:
             result, meta = await execute_with_fallback(
-                safe_req,
-                candidates,
-                http_client,
-                chaos_fail_providers=chaos_fail,
+                upstream_req, candidates, http_client, chaos_fail_providers=chaos_fail
             )
         except ProviderError as err:
-            latency_ms = int((time.perf_counter() - started) * 1000)
-            asyncio.create_task(
-                emit_trace(
-                    {
-                        "request_id": request_id,
-                        "team_id": str(auth.team_id),
-                        "api_key_id": str(auth.api_key_id),
-                        "prompt_version_id": x_tomato_prompt_version_id,
-                        "requested_model": payload.model,
-                        "routing_policy": auth.default_policy,
-                        "pii_redacted_count": pii_count,
-                        "latency_ms": latency_ms,
-                        "status_code": err.status_code,
-                        "error_type": f"{err.provider}_error",
-                        "redacted_prompt_preview": redacted_preview,
-                    }
-                )
-            )
-            return _error_json(err.status_code, err.message, "upstream_provider_error", f"{err.provider}_{err.status_code}")
+            return upstream_failure(err)
 
-        # 8. Guardrail: JSON-schema validation with exactly ONE automatic repair retry
+        prompt_tokens, completion_tokens, total_tokens = _usage(result)
+        cost_inr = calculate_cost_inr(meta["model"], prompt_tokens, completion_tokens)
+
+        # One repair retry. Both calls were billed, so usage is the sum of the two.
         schema_repaired = False
-        schema = extract_json_schema(safe_req.response_format)
+        schema_error = None
         if schema:
-            content = ((result.get("choices") or [{}])[0].get("message") or {}).get("content") or ""
-            valid, err_msg = validate_json_output(content, schema)
+            valid, err_msg = validate_json_output(_output_text(result), schema)
             if not valid:
-                repair_req = build_repair_request(safe_req, content, err_msg or "Invalid JSON", schema)
+                repair_req = build_repair_request(upstream_req, _output_text(result), err_msg or "Invalid JSON", schema)
                 try:
                     result, meta = await execute_with_fallback(
-                        repair_req,
-                        candidates,
-                        http_client,
-                        chaos_fail_providers=chaos_fail,
-                        max_retries=0,
+                        repair_req, candidates, http_client, chaos_fail_providers=chaos_fail, max_retries=0
                     )
+                except ProviderError as err:
+                    schema_error = f"repair call failed: {err.message[:200]}"
+                else:
                     schema_repaired = True
-                except ProviderError:
-                    pass
+                    p2, c2, t2 = _usage(result)
+                    prompt_tokens, completion_tokens, total_tokens = (
+                        prompt_tokens + p2, completion_tokens + c2, total_tokens + t2
+                    )
+                    cost_inr += calculate_cost_inr(meta["model"], p2, c2)
+                    result["usage"] = {
+                        "prompt_tokens": prompt_tokens,
+                        "completion_tokens": completion_tokens,
+                        "total_tokens": total_tokens,
+                    }
+                    valid, schema_error = validate_json_output(_output_text(result), schema)
 
-        usage = result.get("usage") or {}
-        prompt_tokens = int(usage.get("prompt_tokens", 0))
-        completion_tokens = int(usage.get("completion_tokens", 0))
-        total_tokens = int(usage.get("total_tokens", prompt_tokens + completion_tokens))
-        cost_inr = calculate_cost_inr(meta["model"], prompt_tokens, completion_tokens)
-        latency_ms = int((time.perf_counter() - started) * 1000)
-
-        # Store in semantic cache asynchronously
-        asyncio.create_task(store_cache(str(auth.team_id), safe_req, result, http_client))
-
-        # Emit trace asynchronously so DB writes stay off the request path.
-        asyncio.create_task(
-            emit_trace(
-                {
-                    "request_id": request_id,
-                    "team_id": str(auth.team_id),
-                    "api_key_id": str(auth.api_key_id),
-                    "prompt_version_id": x_tomato_prompt_version_id,
-                    "requested_model": payload.model,
-                    "routed_model": meta["model"],
-                    "provider": meta["provider"],
-                    "routing_policy": auth.default_policy,
-                    "prompt_tokens": prompt_tokens,
-                    "completion_tokens": completion_tokens,
-                    "total_tokens": total_tokens,
-                    "cost_inr": float(cost_inr),
-                    "latency_ms": latency_ms,
-                    "cache_hit": False,
-                    "fallback_used": meta["fallback_used"],
-                    "fallback_from": meta["fallback_from"],
-                    "pii_redacted_count": pii_count,
-                    "schema_repaired": schema_repaired,
-                    "status_code": 200,
-                    "redacted_prompt_preview": redacted_preview,
-                }
+        fields = {
+            "routed_model": meta["model"],
+            "provider": meta["provider"],
+            "prompt_tokens": prompt_tokens,
+            "completion_tokens": completion_tokens,
+            "total_tokens": total_tokens,
+            "cost_inr": float(cost_inr),
+            "fallback_used": meta["fallback_used"],
+            "fallback_from": meta["fallback_from"],
+            "schema_repaired": schema_repaired,
+        }
+        if schema_error:
+            return fail(
+                422,
+                f"Model output did not match the JSON schema after one repair: {schema_error}",
+                "invalid_response_error",
+                "schema_validation_failed",
+                **fields,
             )
-        )
 
-        return JSONResponse(
-            content=result,
-            headers={
-                "X-Tomato-Cache": "MISS",
-                "X-Tomato-Provider": meta["provider"],
-                "X-Tomato-Fallback": str(meta["fallback_used"]).lower(),
-                "X-Tomato-Request-Id": request_id,
-            },
-        )
+        emit(200, **fields)
+        headers = {
+            "X-Tomato-Cache": "MISS",
+            "X-Tomato-Provider": meta["provider"],
+            "X-Tomato-Fallback": str(meta["fallback_used"]).lower(),
+            "X-Tomato-Request-Id": request_id,
+        }
+        if safe_req.stream:
+            return StreamingResponse(iter(_as_sse(result)), media_type="text/event-stream", headers=headers)
+        if not x_tomato_prompt_version_id:
+            _background(store_cache(team_id, safe_req, result, http_client))
+        return JSONResponse(content=result, headers=headers)
 
-    # 7B. Streaming SSE path (commits only after first chunk succeeds)
+    # 8B. Streaming path (commits only after the first chunk succeeds)
     try:
         first_chunk, stream_iter, meta = await stream_with_fallback(
-            safe_req,
-            candidates,
-            http_client,
-            chaos_fail_providers=chaos_fail,
+            safe_req, candidates, http_client, chaos_fail_providers=chaos_fail
         )
         ttft_ms = int((time.perf_counter() - started) * 1000)
     except ProviderError as err:
-        latency_ms = int((time.perf_counter() - started) * 1000)
-        asyncio.create_task(
-            emit_trace(
-                {
-                    "request_id": request_id,
-                    "team_id": str(auth.team_id),
-                    "api_key_id": str(auth.api_key_id),
-                    "prompt_version_id": x_tomato_prompt_version_id,
-                    "requested_model": payload.model,
-                    "routing_policy": auth.default_policy,
-                    "pii_redacted_count": pii_count,
-                    "latency_ms": latency_ms,
-                    "status_code": err.status_code,
-                    "error_type": f"{err.provider}_error",
-                    "redacted_prompt_preview": redacted_preview,
-                }
-            )
-        )
-        return _error_json(err.status_code, err.message, "upstream_provider_error", f"{err.provider}_{err.status_code}")
+        return upstream_failure(err)
 
     async def _sse_generator(initial: str, rest: AsyncIterator[str]) -> AsyncIterator[str]:
         prompt_tokens = 0
@@ -402,34 +363,18 @@ async def chat_completions(
             yield f"data: {json.dumps(err_payload)}\n\n"
             yield "data: [DONE]\n\n"
         finally:
-            latency_ms = int((time.perf_counter() - started) * 1000)
-            cost_inr = calculate_cost_inr(meta["model"], prompt_tokens, completion_tokens)
-            asyncio.create_task(
-                emit_trace(
-                    {
-                        "request_id": request_id,
-                        "team_id": str(auth.team_id),
-                        "api_key_id": str(auth.api_key_id),
-                        "prompt_version_id": x_tomato_prompt_version_id,
-                        "requested_model": payload.model,
-                        "routed_model": meta["model"],
-                        "provider": meta["provider"],
-                        "routing_policy": auth.default_policy,
-                        "prompt_tokens": prompt_tokens,
-                        "completion_tokens": completion_tokens,
-                        "total_tokens": total_tokens,
-                        "cost_inr": float(cost_inr),
-                        "latency_ms": latency_ms,
-                        "ttft_ms": ttft_ms,
-                        "cache_hit": False,
-                        "fallback_used": meta["fallback_used"],
-                        "fallback_from": meta["fallback_from"],
-                        "pii_redacted_count": pii_count,
-                        "status_code": status_code,
-                        "error_type": error_type,
-                        "redacted_prompt_preview": redacted_preview,
-                    }
-                )
+            emit(
+                status_code,
+                error_type=error_type,
+                routed_model=meta["model"],
+                provider=meta["provider"],
+                prompt_tokens=prompt_tokens,
+                completion_tokens=completion_tokens,
+                total_tokens=total_tokens,
+                cost_inr=float(calculate_cost_inr(meta["model"], prompt_tokens, completion_tokens)),
+                ttft_ms=ttft_ms,
+                fallback_used=meta["fallback_used"],
+                fallback_from=meta["fallback_from"],
             )
 
     return StreamingResponse(

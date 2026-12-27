@@ -29,6 +29,8 @@ class AuthContext(BaseModel):
     token_budget: Optional[int] = None
     default_policy: str
     blocked_topics: list[str] = Field(default_factory=list)
+    shadow_model: Optional[str] = None
+    ab_config: Optional[dict] = None
     key_hash: str
 
 
@@ -83,7 +85,9 @@ async def authenticate_request(
                 t.spent_inr,
                 t.token_budget,
                 t.default_policy,
-                t.blocked_topics
+                t.blocked_topics,
+                t.shadow_model,
+                t.ab_config
             FROM api_keys k
             JOIN teams t ON t.id = k.team_id
             WHERE k.key_hash = $1
@@ -100,6 +104,10 @@ async def authenticate_request(
     if isinstance(topics, str):
         topics = json.loads(topics)
 
+    ab_config = row["ab_config"]
+    if isinstance(ab_config, str):
+        ab_config = json.loads(ab_config)
+
     ctx = AuthContext(
         api_key_id=row["api_key_id"],
         team_id=row["team_id"],
@@ -110,6 +118,8 @@ async def authenticate_request(
         token_budget=row["token_budget"],
         default_policy=row["default_policy"],
         blocked_topics=topics or [],
+        shadow_model=row["shadow_model"],
+        ab_config=ab_config,
         key_hash=row["key_hash"],
     )
 
