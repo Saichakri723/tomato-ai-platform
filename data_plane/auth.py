@@ -10,7 +10,8 @@ from decimal import Decimal
 from typing import Optional
 from uuid import UUID
 
-from fastapi import Header, HTTPException
+from fastapi import HTTPException, Security
+from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
 from pydantic import BaseModel, Field
 
 from shared_code.db_connection import get_pg_conn, get_redis
@@ -44,13 +45,18 @@ def _unauthorized(message: str) -> HTTPException:
     )
 
 
+# A security scheme (not a Header parameter) so /docs offers "Authorize":
+# Swagger UI never sends a typed `authorization` parameter.
+bearer_scheme = HTTPBearer(auto_error=False)
+
+
 async def authenticate_request(
-    authorization: Optional[str] = Header(default=None),
+    credentials: Optional[HTTPAuthorizationCredentials] = Security(bearer_scheme),
 ) -> AuthContext:
-    if not authorization or not authorization.startswith("Bearer "):
+    if credentials is None:
         raise _unauthorized("Missing or invalid Authorization header. Expected: Bearer <api_key>")
 
-    raw_key = authorization.removeprefix("Bearer ").strip()
+    raw_key = credentials.credentials.strip()
     if not raw_key:
         raise _unauthorized("API key cannot be empty.")
 
