@@ -1,5 +1,7 @@
 # Architecture
 
+![Tomato AI Platform — System Architecture](architecture_diagram.png)
+
 Tomato AI Platform is an internal OpenAI-compatible LLM gateway built to sit between ~40 product teams and upstream model providers (Gemini and Groq). It separates the latency-sensitive request path from management APIs, analytics, and database writes.
 
 ## High-Level Components
