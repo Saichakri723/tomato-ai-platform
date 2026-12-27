@@ -10,6 +10,8 @@ from decimal import Decimal
 # model_name -> (input_inr_per_1m_tokens, output_inr_per_1m_tokens)
 MODEL_PRICING_INR_PER_1M: dict[str, tuple[float, float]] = {
     # Google Gemini
+    "gemini-3.5-flash-lite": (25.50, 212.50),
+    "gemini-3.8-flash": (63.75, 318.75),  # USD 0.75/3.75 until 2026-12-31, then doubles
     "gemini-2.5-flash": (12.75, 51.00),
     "gemini-2.5-flash-lite": (8.50, 34.00),
     "gemini-2.5-pro": (106.25, 425.00),

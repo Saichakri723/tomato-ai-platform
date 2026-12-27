@@ -10,6 +10,7 @@ from contextlib import asynccontextmanager
 import httpx
 from fastapi import FastAPI
 
+from control_plane.routes import eval_hooks
 from data_plane.routes import chat
 from shared_code.config import get_settings
 from shared_code.db_connection import (
@@ -56,3 +57,7 @@ async def get_health():
     }
 
 app.include_router(chat.router)
+
+# The automated tests call the eval hooks on the same base URL as the gateway.
+if get_settings().eval_hooks_enabled:
+    app.include_router(eval_hooks.router)

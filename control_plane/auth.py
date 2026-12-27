@@ -1,7 +1,8 @@
 """Password protection for the Control Plane, keyed on `ADMIN_API_KEY`.
 
 Browsers get an HTTP Basic prompt (any username, the key as password).
-Scripts send `Authorization: Bearer <key>`. Only `/health` is open.
+Scripts send `Authorization: Bearer <key>`. Only `/health` is open, plus the
+`/api/eval/*` test hooks while `EVAL_HOOKS_ENABLED=true`.
 """
 
 import base64
@@ -31,7 +32,8 @@ def _supplied_key(header: str) -> str:
 
 
 async def require_admin(request: Request, call_next):
-    if request.url.path in OPEN_PATHS:
+    path = request.url.path
+    if path in OPEN_PATHS or (path.startswith("/api/eval/") and get_settings().eval_hooks_enabled):
         return await call_next(request)
 
     key = get_settings().admin_api_key

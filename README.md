@@ -53,7 +53,8 @@ python async_trace_worker.py
 ```
 
 Open the Admin Dashboard at **http://localhost:8001/admin**.
-Everything on the Control Plane except `/health` needs `ADMIN_API_KEY`: type it as the password in the browser prompt (any username), or send `Authorization: Bearer <key>`.
+With `EVAL_HOOKS_ENABLED=true`, `/api/eval/*` is served without a key on both the Gateway and the Control Plane.
+Everything else on the Control Plane except `/health` needs `ADMIN_API_KEY`: type it as the password in the browser prompt (any username), or send `Authorization: Bearer <key>`.
 
 ## Eval Hooks (`EVAL_HOOKS_ENABLED=true`)
 

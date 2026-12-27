@@ -73,7 +73,7 @@ async def main() -> None:
     await init_pg_pool()
     try:
         models = [
-            os.getenv("EVAL_MODEL_A", "gemini-2.5-flash"),
+            os.getenv("EVAL_MODEL_A", "gemini-3.5-flash-lite"),
             os.getenv("EVAL_MODEL_B", "openai/gpt-oss-20b"),
         ]
         async with get_pg_conn() as conn:

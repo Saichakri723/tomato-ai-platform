@@ -19,8 +19,8 @@ SUPPORTED_PROVIDERS: list[str] = ["gemini", "groq"]
 _gemini = GeminiProvider()
 _groq = GroqProvider()
 
-DEFAULT_GEMINI_MODEL = "gemini-2.5-flash"
-BEST_GEMINI_MODEL = "gemini-2.5-pro"
+DEFAULT_GEMINI_MODEL = "gemini-3.5-flash-lite"
+BEST_GEMINI_MODEL = "gemini-3.8-flash"
 DEFAULT_GROQ_MODEL = "openai/gpt-oss-120b"
 FAST_GROQ_MODEL = "openai/gpt-oss-20b"
 
