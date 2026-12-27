@@ -11,7 +11,7 @@ from data_plane.providers.base import BaseProvider, ProviderError
 from data_plane.schemas import ChatCompletionRequest
 from shared_code.config import get_settings
 
-GEMINI_OPENAI_CHAT_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
+GEMINI_OPENAI_CHAT_URL = f"{get_settings().gemini_api_base}/openai/chat/completions"
 
 # Gemini 3 rejects tool-call history without its "thought signature". Calls made
 # by another model (fallback mid-conversation) have none, so send Google's

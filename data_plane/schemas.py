@@ -4,7 +4,7 @@ import time
 import uuid
 from typing import Any, Literal, Optional
 
-from pydantic import BaseModel, ConfigDict, Field
+from pydantic import BaseModel, ConfigDict, Field, model_validator
 
 
 class ChatMessage(BaseModel):
@@ -26,12 +26,20 @@ class ToolDefinition(BaseModel):
     function: FunctionDefinition
 
 
+class PromptRef(BaseModel):
+    """Gateway extension: render the team's promoted prompt version server-side."""
+
+    name: str = Field(..., min_length=1)
+    variables: dict[str, Any] = Field(default_factory=dict)
+
+
 class ChatCompletionRequest(BaseModel):
     # Ignore extra OpenAI SDK fields we don't explicitly handle so client upgrades don't 422.
     model_config = ConfigDict(extra="ignore")
 
     model: str = Field(default="auto", min_length=1)
-    messages: list[ChatMessage] = Field(..., min_length=1)
+    messages: list[ChatMessage] = Field(default_factory=list)
+    prompt: Optional[PromptRef] = None
     stream: bool = False
     temperature: Optional[float] = Field(default=0.7, ge=0.0, le=2.0)
     max_tokens: Optional[int] = Field(default=None, ge=1)
@@ -39,6 +47,12 @@ class ChatCompletionRequest(BaseModel):
     tool_choice: Optional[str | dict[str, Any]] = None
     response_format: Optional[dict[str, Any]] = None
     stream_options: Optional[dict[str, Any]] = None
+
+    @model_validator(mode="after")
+    def _needs_input(self) -> "ChatCompletionRequest":
+        if not self.messages and not self.prompt:
+            raise ValueError("Provide `messages` or `prompt`.")
+        return self
 
 
 class UsageStats(BaseModel):

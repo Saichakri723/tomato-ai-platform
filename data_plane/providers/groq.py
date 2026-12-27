@@ -11,7 +11,7 @@ from data_plane.providers.base import BaseProvider, ProviderError
 from data_plane.schemas import ChatCompletionRequest
 from shared_code.config import get_settings
 
-GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
+GROQ_CHAT_URL = f"{get_settings().groq_api_base}/chat/completions"
 
 # Gemini tool calls carry `extra_content`, which Groq rejects.
 def _without_extra_content(message: dict[str, Any]) -> dict[str, Any]:

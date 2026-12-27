@@ -24,6 +24,12 @@ SEED_ORDERS = [
     ("ORD-104", "Sneha Patel", "9811223344", "sneha@example.com", "Coffee Maker", 1899.00, "refunded"),
 ]
 
+SYSTEM_PROMPT = (
+    "You are Tomato's helpful refund-resolution agent. "
+    "Always look up the order, check eligibility before issuing a refund, "
+    "and give the customer a clear, concise answer."
+)
+
 TOOLS = [
     {
         "type": "function",
@@ -144,25 +150,22 @@ async def run_refund_agent(user_message: str, api_key: str, model: str = "auto",
     gateway_url = f"{settings.gateway_base_url.rstrip('/')}/v1/chat/completions"
     headers = {"Authorization": f"Bearer {api_key}"}
 
-    messages: list[dict[str, Any]] = [
-        {
-            "role": "system",
-            "content": (
-                "You are Tomato's helpful refund-resolution agent. "
-                "Always look up the order, check eligibility before issuing a refund, "
-                "and give the customer a clear, concise answer."
-            ),
-        },
-        {"role": "user", "content": user_message},
-    ]
+    # The system prompt comes from the registry (promote a version, no redeploy);
+    # the built-in one is used only when the team has no "refund-agent" prompt.
+    prompt: dict[str, Any] | None = {"name": "refund-agent"}
+    messages: list[dict[str, Any]] = [{"role": "user", "content": user_message}]
 
     async with httpx.AsyncClient(timeout=45.0) as client:
         for _ in range(max_turns):
-            resp = await client.post(
-                gateway_url,
-                headers=headers,
-                json={"model": model, "messages": messages, "tools": TOOLS, "temperature": 0.0},
-            )
+            body = {"model": model, "messages": messages, "tools": TOOLS, "temperature": 0.0}
+            if prompt:
+                body["prompt"] = prompt
+            resp = await client.post(gateway_url, headers=headers, json=body)
+            if prompt and resp.status_code == 400 and "invalid_prompt" in resp.text:
+                prompt = None
+                messages.insert(0, {"role": "system", "content": SYSTEM_PROMPT})
+                body.pop("prompt")
+                resp = await client.post(gateway_url, headers=headers, json=body)
             if resp.status_code >= 400:
                 print(f"[refund_agent] Gateway error HTTP {resp.status_code}: {resp.text}")
                 resp.raise_for_status()

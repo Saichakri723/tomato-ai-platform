@@ -5,12 +5,14 @@ from contextlib import asynccontextmanager
 from fastapi import FastAPI
 
 from control_plane.auth import require_admin
+from mcp_server import mcp
 from control_plane.routes import (
     admin_dashboard,
     analytics,
     api_keys,
     budgets,
     eval_hooks,
+    evals,
     policies,
     prompts,
     teams,
@@ -34,7 +36,8 @@ async def lifespan(app: FastAPI):
     await ensure_schema_initialized()
     await init_redis()
     try:
-        yield
+        async with mcp.session_manager.run():
+            yield
     finally:
         await close_redis()
         await close_pg_pool()
@@ -61,8 +64,12 @@ app.include_router(api_keys.router)
 app.include_router(budgets.router)
 app.include_router(policies.router)
 app.include_router(prompts.router)
+app.include_router(evals.router)
 app.include_router(analytics.router)
 app.include_router(admin_dashboard.router)
 
 if get_settings().eval_hooks_enabled:
     app.include_router(eval_hooks.router)
+
+# Mounted last so it only receives paths no router claimed (it serves /mcp).
+app.mount("/", mcp.streamable_http_app())

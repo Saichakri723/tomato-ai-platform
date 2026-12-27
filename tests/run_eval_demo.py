@@ -2,15 +2,11 @@
 
 import asyncio
 import json
-import os
 from pathlib import Path
-from uuid import UUID
 
 import httpx
 
-from eval_runner import run_eval_job
 from shared_code.config import get_settings
-from shared_code.db_connection import close_pg_pool, get_pg_conn, init_pg_pool
 
 
 async def main() -> None:
@@ -69,42 +65,32 @@ async def main() -> None:
         v2_resp.raise_for_status()
         v2_id = v2_resp.json()["id"]
 
-    # 3. Create dataset + eval run in Postgres and execute through the gateway
-    await init_pg_pool()
-    try:
-        models = [
-            os.getenv("EVAL_MODEL_A", "gemini-3.5-flash-lite"),
-            os.getenv("EVAL_MODEL_B", "openai/gpt-oss-20b"),
-        ]
-        async with get_pg_conn() as conn:
-            dataset_id = await conn.fetchval(
-                "INSERT INTO eval_datasets (team_id, name, cases) VALUES ($1::uuid, $2, $3::jsonb) RETURNING id",
-                team_id,
-                "refund-triage-eval",
-                json.dumps(cases),
-            )
-            run_id = await conn.fetchval(
-                """
-                INSERT INTO eval_runs (dataset_id, status, prompt_version_ids, models)
-                VALUES ($1, 'pending', $2::jsonb, $3::jsonb)
-                RETURNING id
-                """,
-                dataset_id,
-                json.dumps([v1_id, v2_id]),
-                json.dumps(models),
-            )
+        # 3. Queue the run; the trace worker executes it in the background
+        d_resp = await client.post(
+            f"{cp_base}/api/evals/datasets",
+            json={"team_id": team_id, "name": "refund-triage-eval", "cases": cases},
+        )
+        d_resp.raise_for_status()
+        r_resp = await client.post(
+            f"{cp_base}/api/evals/runs",
+            json={"dataset_id": d_resp.json()["id"], "prompt_version_ids": [v1_id, v2_id]},
+        )
+        r_resp.raise_for_status()
+        run_id = r_resp.json()["id"]
 
-        summary = await run_eval_job(UUID(str(run_id)), api_key)
-        print("\nEval Run Summary (v1 vs v2 x 2 models):")
-        print(json.dumps(summary, indent=2))
+        run = r_resp.json()
+        for _ in range(120):
+            run = (await client.get(f"{cp_base}/api/evals/runs/{run_id}")).json()
+            if run["status"] in ("completed", "failed"):
+                break
+            await asyncio.sleep(5)
+        print("\nEval run", run["status"], "(v1 vs v2 x 2 models):")
+        print(json.dumps(run["summary"], indent=2))
 
-        # 4. Promote v2 without redeploy
-        async with httpx.AsyncClient(timeout=15.0, headers={"Authorization": f"Bearer {settings.admin_api_key}"}) as client:
-            prom = await client.post(f"{cp_base}/api/prompts/{prompt_id}/promote/{v2_id}")
-            prom.raise_for_status()
-            print(f"\nPromoted prompt version v2 ({v2_id}) as active with zero deploy!")
-    finally:
-        await close_pg_pool()
+        # 4. Promote v2 without a redeploy
+        prom = await client.post(f"{cp_base}/api/prompts/{prompt_id}/promote/{v2_id}")
+        prom.raise_for_status()
+        print(f"\nPromoted v2 ({v2_id}) with zero deploy")
 
 
 if __name__ == "__main__":

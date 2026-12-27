@@ -3,6 +3,7 @@
 import asyncio
 from dataclasses import dataclass
 import random
+import time
 from typing import Any, AsyncIterator
 
 import httpx
@@ -13,6 +14,7 @@ from data_plane.providers.groq import GroqProvider
 from data_plane.routing.circuit_breaker import CircuitBreaker
 from data_plane.schemas import ChatCompletionRequest
 from shared_code.config import get_settings
+from shared_code.pricing_table import MODEL_PRICING_INR_PER_1M, get_model_pricing
 
 SUPPORTED_PROVIDERS: list[str] = ["gemini", "groq"]
 
@@ -35,20 +37,31 @@ class RouteCandidate:
         return f"{self.provider.name}:{self.model}"
 
 
+def _price(candidate: RouteCandidate) -> float:
+    return sum(get_model_pricing(candidate.model))
+
+
+_FAST_PAIR = [RouteCandidate(_groq, FAST_GROQ_MODEL), RouteCandidate(_gemini, DEFAULT_GEMINI_MODEL)]
+
 POLICY_ROUTES: dict[str, list[RouteCandidate]] = {
-    "cheapest": [
-        RouteCandidate(_groq, FAST_GROQ_MODEL),
-        RouteCandidate(_gemini, DEFAULT_GEMINI_MODEL),
-    ],
-    "fastest": [
-        RouteCandidate(_groq, FAST_GROQ_MODEL),
-        RouteCandidate(_gemini, DEFAULT_GEMINI_MODEL),
-    ],
+    # Ordered by the pricing table, so a price change reorders the route.
+    "cheapest": sorted(_FAST_PAIR, key=_price),
+    # Reordered per request by measured latency; this is the order until both are measured.
+    "fastest": _FAST_PAIR,
     "best_quality": [
         RouteCandidate(_gemini, BEST_GEMINI_MODEL),
         RouteCandidate(_groq, DEFAULT_GROQ_MODEL),
     ],
 }
+
+# Moving average of seconds to a response (first chunk for streams), per provider+model.
+_latency: dict[str, float] = {}
+
+
+def record_latency(key: str, seconds: float) -> None:
+    previous = _latency.get(key)
+    _latency[key] = seconds if previous is None else 0.8 * previous + 0.2 * seconds
+
 
 _settings = get_settings()
 circuit_breaker = CircuitBreaker(
@@ -79,22 +92,30 @@ def resolve_candidates(requested_model: str, team_policy: str) -> list[RouteCand
     norm = (requested_model or "auto").strip().lower()
     policy_key = (team_policy or "cheapest").strip().lower()
 
-    if "gemini" in norm:
-        model_name = DEFAULT_GEMINI_MODEL if norm == "gemini" else requested_model
+    # Only names we actually know pin a model; everything else follows team policy.
+    if norm == "gemini" or (norm.startswith("gemini") and norm in MODEL_PRICING_INR_PER_1M):
+        model_name = DEFAULT_GEMINI_MODEL if norm == "gemini" else norm
         return [
             RouteCandidate(_gemini, model_name),
             RouteCandidate(_groq, DEFAULT_GROQ_MODEL),
         ]
 
-    if any(tok in norm for tok in ("gpt-oss", "qwen", "allam", "llama", "mixtral", "gemma", "groq")):
-        model_name = DEFAULT_GROQ_MODEL if norm == "groq" else requested_model
+    if norm == "groq" or (not norm.startswith("gemini") and norm in MODEL_PRICING_INR_PER_1M):
+        model_name = DEFAULT_GROQ_MODEL if norm == "groq" else norm
         return [
             RouteCandidate(_groq, model_name),
             RouteCandidate(_gemini, DEFAULT_GEMINI_MODEL),
         ]
 
-    # "auto" or any unknown model routes by the team's policy
-    return list(POLICY_ROUTES.get(policy_key, POLICY_ROUTES["cheapest"]))
+    route = list(POLICY_ROUTES.get(policy_key, POLICY_ROUTES["cheapest"]))
+    if policy_key == "fastest" and all(c.breaker_key in _latency for c in route):
+        route.sort(key=lambda c: _latency[c.breaker_key])
+    return route
+
+
+def _trips_breaker(err: ProviderError) -> bool:
+    """A caller's bad request (400, 422) says nothing about provider health."""
+    return err.retryable or err.status_code in (401, 403, 404)
 
 
 def _backoff_seconds(attempt: int) -> float:
@@ -150,10 +171,12 @@ async def execute_with_fallback(
             continue
 
         for attempt in range(retries + 1):
+            started = time.perf_counter()
             try:
                 result = await candidate.provider.chat_completion(
                     request, candidate.model, http_client
                 )
+                record_latency(candidate.breaker_key, time.perf_counter() - started)
                 cb.record_success(candidate.breaker_key)
                 meta = {
                     "provider": candidate.provider.name,
@@ -165,7 +188,8 @@ async def execute_with_fallback(
             except ProviderError as err:
                 last_err = err
                 attempt_errors.append(f"{candidate.breaker_key} ({err.status_code}): {err.message[:200]}")
-                cb.record_failure(candidate.breaker_key, err.message)
+                if _trips_breaker(err):
+                    cb.record_failure(candidate.breaker_key, err.message)
                 fallback_from = fallback_from or candidate.provider.name
                 if not err.retryable or attempt >= retries:
                     break
@@ -231,8 +255,10 @@ async def stream_with_fallback(
             stream_iter = candidate.provider.chat_completion_stream(
                 request, candidate.model, http_client
             )
+            started = time.perf_counter()
             try:
                 first_chunk = await anext(stream_iter)
+                record_latency(candidate.breaker_key, time.perf_counter() - started)
                 cb.record_success(candidate.breaker_key)
                 meta = {
                     "provider": candidate.provider.name,
@@ -253,7 +279,8 @@ async def stream_with_fallback(
             except ProviderError as err:
                 last_err = err
                 attempt_errors.append(f"{candidate.breaker_key} ({err.status_code}): {err.message[:200]}")
-                cb.record_failure(candidate.breaker_key, err.message)
+                if _trips_breaker(err):
+                    cb.record_failure(candidate.breaker_key, err.message)
                 fallback_from = fallback_from or candidate.provider.name
                 if not err.retryable or attempt >= retries:
                     break

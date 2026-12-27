@@ -1,145 +1,98 @@
-"""Benchmark: 50 concurrent SSE streams measuring gateway overhead (provider time excluded).
+"""50 concurrent SSE streams through the real gateway, against a mock provider.
 
-Uses FastAPI's in-process app with real routing, PII redaction, blocked-topics check,
-RPM limiter, budget check, and async trace emission — swapping ONLY the upstream LLM
-HTTP call for a near-instant (~0.5ms) mock SSE stream so provider latency & free-tier
-rate limits don't pollute the gateway overhead measurement.
+Auth, rate limit, budget, PII, blocked topics, routing and trace emission all run
+for real against Redis and Postgres; only the LLM is mocked (fixed timing). Each
+round also calls the mock directly, so overhead = through gateway - direct.
+
+    docker compose up -d
+    python -m tests.benchmark_overhead
 """
 
 import asyncio
 import json
-import statistics
+import os
+import subprocess
+import sys
 import time
-from decimal import Decimal
-from typing import AsyncIterator
-from unittest.mock import AsyncMock, patch
-from uuid import uuid4
 
 import httpx
 
-from data_plane.auth import AuthContext, authenticate_request
-from data_plane.main import app
-from data_plane.providers.base import BaseProvider
-from data_plane.routing.router import RouteCandidate
+MOCK = "http://127.0.0.1:9100"
+GATEWAY = "http://127.0.0.1:9101"
+CONCURRENCY = 50
+ROUNDS = 6
 
 
 def _percentile(values: list[float], p: float) -> float:
-    if not values:
-        return 0.0
-    s = sorted(values)
-    idx = int(round((p / 100.0) * (len(s) - 1)))
-    return s[idx]
+    ordered = sorted(values)
+    return ordered[min(len(ordered) - 1, int(round(p / 100 * (len(ordered) - 1))))]
 
 
-class _InstantMockProvider(BaseProvider):
-    name = "mock"
-
-    async def chat_completion(self, request, model, http_client):
-        return {
-            "id": "chatcmpl-bench",
-            "object": "chat.completion",
-            "created": 1,
-            "model": model,
-            "choices": [
-                {
-                    "index": 0,
-                    "message": {"role": "assistant", "content": "Hello from Tomato gateway!"},
-                    "finish_reason": "stop",
-                }
-            ],
-            "usage": {"prompt_tokens": 12, "completion_tokens": 5, "total_tokens": 17},
-        }
-
-    async def chat_completion_stream(self, request, model, http_client) -> AsyncIterator[str]:
-        yield 'data: {"id":"chatcmpl-bench","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Hello "}}]}\n\n'
-        yield 'data: {"id":"chatcmpl-bench","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"world!"},"finish_reason":"stop"}],"usage":{"prompt_tokens":12,"completion_tokens":5,"total_tokens":17}}\n\n'
-        yield "data: [DONE]\n\n"
-
-
-async def run_benchmark(concurrency: int = 50) -> dict:
-    fake_auth = AuthContext(
-        api_key_id=uuid4(),
-        team_id=uuid4(),
-        team_name="bench-team",
-        rpm_limit=10000,
-        budget_inr=Decimal("10000.0"),
-        spent_inr=Decimal("0.0"),
-        default_policy="fastest",
-        blocked_topics=["gambling"],
-        key_hash="bench-hash",
+def _serve(target: str, port: int, workers: int, env: dict) -> subprocess.Popen:
+    return subprocess.Popen(
+        [sys.executable, "-m", "uvicorn", target, "--port", str(port), "--workers", str(workers),
+         "--log-level", "warning", "--no-access-log"],
+        env=env,
     )
 
-    mock_provider = _InstantMockProvider()
-    mock_candidates = [RouteCandidate(mock_provider, "mock-fast")]
 
-    app.dependency_overrides[authenticate_request] = lambda: fake_auth
-    app.state.http_client = httpx.AsyncClient()
-
-    async def _one(client: httpx.AsyncClient) -> tuple[bool, float, float]:
-        started = time.perf_counter()
-        ttft_ms = 0.0
-        ok = False
+async def _wait(client: httpx.AsyncClient, url: str) -> None:
+    for _ in range(100):
         try:
-            async with client.stream(
-                "POST",
-                "/v1/chat/completions",
-                headers={"Authorization": "Bearer tm_bench"},
-                json={
-                    "model": "auto",
-                    "stream": True,
-                    "messages": [
-                        {
-                            "role": "user",
-                            "content": "Hi, my phone is +91 9876543210. Say hello!",
-                        }
-                    ],
-                },
-            ) as resp:
-                if resp.status_code != 200:
-                    return False, 0.0, (time.perf_counter() - started) * 1000
-                async for line in resp.aiter_lines():
-                    if line.startswith("data:") and ttft_ms == 0.0:
-                        ttft_ms = (time.perf_counter() - started) * 1000
-                    if line.strip() == "data: [DONE]":
-                        ok = True
-                        break
-        except Exception:
-            ok = False
-        total_ms = (time.perf_counter() - started) * 1000
-        return ok, ttft_ms, total_ms
+            await client.get(url)
+            return
+        except httpx.TransportError:
+            await asyncio.sleep(0.1)
+    raise RuntimeError(f"{url} did not start")
 
+
+async def _stream(client: httpx.AsyncClient, url: str, key: str) -> tuple[float, float]:
+    body = {"model": "auto", "stream": True,
+            "messages": [{"role": "user", "content": "My phone is +91 9876543210. Say hello."}]}
+    started = time.perf_counter()
+    ttft = 0.0
+    async with client.stream("POST", url, json=body, headers={"Authorization": f"Bearer {key}"}) as resp:
+        resp.raise_for_status()
+        async for line in resp.aiter_lines():
+            if line.startswith("data:") and not ttft:
+                ttft = (time.perf_counter() - started) * 1000
+    return ttft, (time.perf_counter() - started) * 1000
+
+
+async def main() -> None:
+    env = os.environ | {"GROQ_API_BASE": f"{MOCK}/openai/v1", "GROQ_API_KEY": "mock", "EVAL_HOOKS_ENABLED": "true"}
+    servers = [
+        _serve("tests.mock_provider:app", 9100, 1, env),
+        _serve("data_plane.main:app", 9101, int(os.getenv("WEB_CONCURRENCY", "2")), env),
+    ]
+    limits = httpx.Limits(max_connections=200, max_keepalive_connections=200)
     try:
-        with (
-            patch("data_plane.routes.chat.check_rate_limit", new=AsyncMock(return_value=(True, 0))),
-            patch("data_plane.routes.chat.check_budget", new=AsyncMock(return_value=(True, None))),
-            patch("data_plane.routes.chat.emit_trace", new=AsyncMock(return_value=None)),
-            patch("data_plane.routes.chat.resolve_candidates", return_value=mock_candidates),
-        ):
-            transport = httpx.ASGITransport(app=app)
-            async with httpx.AsyncClient(transport=transport, base_url="http://gateway.local") as client:
-                # Warm up 1 request
-                await _one(client)
-                results = await asyncio.gather(*[_one(client) for _ in range(concurrency)])
+        async with httpx.AsyncClient(timeout=30.0, limits=limits) as client:
+            await _wait(client, f"{MOCK}/docs")
+            await _wait(client, f"{GATEWAY}/health")
+            team = await client.post(f"{GATEWAY}/api/eval/team", json={"rpm": 100000, "blocked_topics": ["gambling"]})
+            key = team.json()["api_key"]
+            urls = {"direct": f"{MOCK}/openai/v1/chat/completions", "gateway": f"{GATEWAY}/v1/chat/completions"}
+            samples = {name: [] for name in urls}
+            for round_number in range(ROUNDS):
+                for name, url in urls.items():
+                    batch = await asyncio.gather(*[_stream(client, url, key) for _ in range(CONCURRENCY)])
+                    if round_number:  # first round warms up connections
+                        samples[name] += batch
+
+        report = {"concurrency": CONCURRENCY, "streams": len(samples["gateway"])}
+        for index, metric in enumerate(("ttft", "total")):
+            for p in (50, 95):
+                direct = _percentile([s[index] for s in samples["direct"]], p)
+                through = _percentile([s[index] for s in samples["gateway"]], p)
+                report[f"{metric}_p{p}_ms"] = {
+                    "direct": round(direct, 1), "gateway": round(through, 1), "overhead": round(through - direct, 1)
+                }
+        print(json.dumps(report, indent=2))
     finally:
-        app.dependency_overrides.clear()
-        await app.state.http_client.aclose()
-
-    successes = [r for r in results if r[0]]
-    ttfts = [r[1] for r in successes if r[1] > 0]
-    totals = [r[2] for r in successes]
-
-    summary = {
-        "concurrency": concurrency,
-        "succeeded": len(successes),
-        "ttft_p50_ms": round(_percentile(ttfts, 50), 2),
-        "ttft_p95_ms": round(_percentile(ttfts, 95), 2),
-        "total_p50_ms": round(_percentile(totals, 50), 2),
-        "total_p95_ms": round(_percentile(totals, 95), 2),
-        "total_mean_ms": round(statistics.mean(totals), 2) if totals else 0.0,
-    }
-    print(json.dumps(summary, indent=2))
-    return summary
+        for server in servers:
+            server.terminate()
 
 
 if __name__ == "__main__":
-    asyncio.run(run_benchmark(50))
+    asyncio.run(main())

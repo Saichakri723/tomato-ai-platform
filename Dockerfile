@@ -14,4 +14,4 @@ COPY . .
 #   data_plane:          uvicorn data_plane.main:app --host 0.0.0.0 --port ${PORT:-8000}
 #   control_plane:       uvicorn control_plane.main:app --host 0.0.0.0 --port ${PORT:-8001}
 #   async_trace_worker:  python async_trace_worker.py
-CMD ["sh", "-c", "uvicorn data_plane.main:app --host 0.0.0.0 --port ${PORT:-8000}"]
+CMD ["sh", "-c", "uvicorn data_plane.main:app --host 0.0.0.0 --port ${PORT:-8000} --workers ${WEB_CONCURRENCY:-2}"]

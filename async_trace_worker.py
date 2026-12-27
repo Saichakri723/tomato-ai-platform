@@ -11,11 +11,15 @@ import signal
 from decimal import Decimal
 from typing import Any
 
+import asyncpg
+
 from data_plane.limits.budget import record_usage_in_redis
+from eval_runner import run_pending_evals
 from shared_code.config import get_settings
 from shared_code.db_connection import (
     close_pg_pool,
     close_redis,
+    ensure_schema_initialized,
     get_pg_conn,
     get_redis,
     init_pg_pool,
@@ -73,6 +77,7 @@ async def _flush_batch(events: list[dict[str, Any]]) -> None:
                 int(ev.get("status_code", 200)),
                 ev.get("error_type"),
                 ev.get("redacted_prompt_preview"),
+                ev.get("ab_variant"),
             )
         )
 
@@ -91,7 +96,7 @@ async def _flush_batch(events: list[dict[str, Any]]) -> None:
                     prompt_tokens, completion_tokens, total_tokens, cost_inr,
                     latency_ms, ttft_ms, cache_hit, fallback_used, fallback_from,
                     pii_redacted_count, schema_repaired, shadow_model,
-                    status_code, error_type, redacted_prompt_preview
+                    status_code, error_type, redacted_prompt_preview, ab_variant
                 )
                 VALUES (
                     $1, $2::uuid, $3::uuid, $4::uuid,
@@ -99,7 +104,7 @@ async def _flush_batch(events: list[dict[str, Any]]) -> None:
                     $9, $10, $11, $12,
                     $13, $14, $15, $16, $17,
                     $18, $19, $20,
-                    $21, $22, $23
+                    $21, $22, $23, $24
                 )
                 """,
                 trace_rows,
@@ -123,6 +128,30 @@ async def _flush_batch(events: list[dict[str, Any]]) -> None:
         await record_usage_in_redis(tid, float(delta_cost), delta_tokens)
 
 
+async def _process(stream: str, group: str, entries: list) -> None:
+    """Write entries to Postgres, then ack. One bad event can't sink its batch."""
+    msg_ids: list[str] = []
+    events: list[dict[str, Any]] = []
+    for msg_id, fields in entries:
+        msg_ids.append(msg_id)
+        try:
+            events.append(json.loads((fields or {})["payload"]))
+        except (KeyError, json.JSONDecodeError):
+            pass
+
+    try:
+        await _flush_batch(events)
+    except (asyncpg.DataError, asyncpg.IntegrityConstraintViolationError, ValueError, ArithmeticError):
+        for event in events:
+            try:
+                await _flush_batch([event])
+            except (asyncpg.DataError, asyncpg.IntegrityConstraintViolationError, ValueError, ArithmeticError) as exc:
+                print(f"[trace_worker] Dropped bad event {event.get('request_id')}: {exc}")
+    # Any other error (database down) leaves the entries pending for a retry.
+    if msg_ids:
+        await get_redis().xack(stream, group, *msg_ids)
+
+
 async def run_worker() -> None:
     settings = get_settings()
     stream = settings.trace_stream_name
@@ -130,6 +159,10 @@ async def run_worker() -> None:
     consumer = f"worker-{os.getpid()}"
 
     await init_pg_pool()
+    try:
+        await ensure_schema_initialized()
+    except Exception as exc:  # the control plane may be applying it right now
+        print(f"[trace_worker] Schema check skipped: {exc}")
     await init_redis()
     await _ensure_consumer_group(stream, group)
 
@@ -141,12 +174,19 @@ async def run_worker() -> None:
         except NotImplementedError:
             pass
 
+    # Eval runs are background jobs; they share this process but not the trace loop.
+    eval_task = asyncio.create_task(run_pending_evals())
+
     print(f"[trace_worker] Listening on stream={stream} group={group} consumer={consumer}")
     redis = get_redis()
 
     try:
         while not stop_event.is_set():
             try:
+                # Retry batches an earlier worker read but never finished.
+                claimed = await redis.xautoclaim(stream, group, consumer, min_idle_time=30000, count=BATCH_SIZE)
+                if claimed[1]:
+                    await _process(stream, group, claimed[1])
                 messages = await redis.xreadgroup(
                     groupname=group,
                     consumername=consumer,
@@ -154,29 +194,13 @@ async def run_worker() -> None:
                     count=BATCH_SIZE,
                     block=BLOCK_MS,
                 )
-                if not messages:
-                    continue
-
-                msg_ids: list[str] = []
-                events: list[dict[str, Any]] = []
-                for _stream_name, entries in messages:
-                    for msg_id, fields in entries:
-                        msg_ids.append(msg_id)
-                        raw = fields.get("payload")
-                        if raw:
-                            try:
-                                events.append(json.loads(raw))
-                            except json.JSONDecodeError:
-                                pass
-
-                if events:
-                    await _flush_batch(events)
-                if msg_ids:
-                    await redis.xack(stream, group, *msg_ids)
+                for _stream_name, entries in messages or []:
+                    await _process(stream, group, entries)
             except Exception as exc:
                 print(f"[trace_worker] Error processing batch: {exc}")
                 await asyncio.sleep(1.0)
     finally:
+        eval_task.cancel()
         await close_redis()
         await close_pg_pool()
         print("[trace_worker] Shutdown complete.")

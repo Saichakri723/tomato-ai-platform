@@ -188,3 +188,34 @@ async def get_shadow_report(hours: int = 24):
         }
         for r in rows
     ]
+
+
+@router.get("/ab-report")
+async def get_ab_report(hours: int = 24):
+    """Live metrics per A/B variant, per team."""
+    async with get_pg_conn() as conn:
+        rows = await conn.fetch(
+            """
+            SELECT t.name AS team_name, tr.ab_variant,
+                   COUNT(*) AS requests,
+                   AVG((tr.status_code >= 400)::int) AS error_rate,
+                   COALESCE(PERCENTILE_CONT(0.95) WITHIN GROUP (ORDER BY tr.latency_ms), 0) AS p95_latency_ms,
+                   AVG(tr.cost_inr) AS avg_cost_inr
+            FROM traces tr JOIN teams t ON t.id = tr.team_id
+            WHERE tr.ab_variant IS NOT NULL AND tr.created_at >= NOW() - ($1 || ' hours')::interval
+            GROUP BY t.name, tr.ab_variant
+            ORDER BY t.name, tr.ab_variant
+            """,
+            str(hours),
+        )
+    return [
+        {
+            "team_name": r["team_name"],
+            "variant": r["ab_variant"],
+            "requests": int(r["requests"]),
+            "error_rate": round(float(r["error_rate"]), 4),
+            "p95_latency_ms": round(float(r["p95_latency_ms"]), 2),
+            "avg_cost_inr": round(float(r["avg_cost_inr"]), 6),
+        }
+        for r in rows
+    ]
