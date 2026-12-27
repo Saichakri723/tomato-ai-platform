@@ -13,6 +13,14 @@ from shared_code.config import get_settings
 
 GROQ_CHAT_URL = "https://api.groq.com/openai/v1/chat/completions"
 
+# Gemini tool calls carry `extra_content`, which Groq rejects.
+def _without_extra_content(message: dict[str, Any]) -> dict[str, Any]:
+    calls = message.get("tool_calls")
+    if not calls:
+        return message
+    return {**message, "tool_calls": [{k: v for k, v in c.items() if k != "extra_content"} for c in calls]}
+
+
 class GroqProvider(BaseProvider):
     name: str = "groq"
 
@@ -36,7 +44,7 @@ class GroqProvider(BaseProvider):
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": model,
-            "messages": [m.model_dump(exclude_none=True) for m in request.messages],
+            "messages": [_without_extra_content(m.model_dump(exclude_none=True)) for m in request.messages],
             "stream": stream,
         }
         if request.temperature is not None:

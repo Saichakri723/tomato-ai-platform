@@ -13,6 +13,17 @@ from shared_code.config import get_settings
 
 GEMINI_OPENAI_CHAT_URL = "https://generativelanguage.googleapis.com/v1beta/openai/chat/completions"
 
+# Gemini 3 rejects tool-call history without its "thought signature". Calls made
+# by another model (fallback mid-conversation) have none, so send Google's
+# documented placeholder for that case.
+def _with_thought_signatures(message: dict[str, Any]) -> dict[str, Any]:
+    calls = message.get("tool_calls")
+    if not calls:
+        return message
+    placeholder = {"google": {"thought_signature": "skip_thought_signature_validator"}}
+    return {**message, "tool_calls": [{"extra_content": placeholder, **c} for c in calls]}
+
+
 class GeminiProvider(BaseProvider):
     name: str = "gemini"
 
@@ -36,7 +47,7 @@ class GeminiProvider(BaseProvider):
     ) -> dict[str, Any]:
         payload: dict[str, Any] = {
             "model": model,
-            "messages": [m.model_dump(exclude_none=True) for m in request.messages],
+            "messages": [_with_thought_signatures(m.model_dump(exclude_none=True)) for m in request.messages],
             "stream": stream,
         }
         if request.temperature is not None:
